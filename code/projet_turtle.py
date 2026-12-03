@@ -42,6 +42,7 @@ _RACINE = _ICI.parent.parent
 sys.path.insert(0, str(_ICI))
 sys.path.insert(0, str(_RACINE / "Devoir1" / "code"))
 sys.path.insert(0, str(_RACINE / "Devoir2" / "code"))
+sys.path.insert(0, str(_RACINE / "Lab1" / "code"))
 
 from ihr_ros import config  # noqa: E402
 from ihr_ros.backends.base import Twist  # noqa: E402
@@ -51,7 +52,14 @@ from ihr_ros.turtle_io import open_turtle  # noqa: E402
 
 import gesture_commands  # noqa: E402
 from arbiter import Arbitre, Commande, JournalArbitrage  # noqa: E402
+from deliberation import deliberer  # noqa: E402
+from scene_turtlesim import dessiner_si_ros, effacer_si_ros, placer_si_ros  # noqa: E402
 from navigator import LisseurCible, calculer_consigne  # noqa: E402
+from obstacle import bloque, distance_au_rectangle, rectangle_turtlesim  # noqa: E402
+from planif.world import World, load_config as charger_config_planif  # noqa: E402
+from grille_projet import VueGrilleProjet  # noqa: E402
+from contournement import Contournement, planifier_contournement, planifier_mission  # noqa: E402
+from chemin_sans_nav2 import planifier_chemin  # noqa: E402
 from object_tracker import ObjectTracker  # noqa: E402
 
 
@@ -80,15 +88,21 @@ class FilVocal(threading.Thread):
     """
 
     def __init__(self, arbitre: Arbitre, settings: dict[str, Any],
-                 mode_entree: str, phrases: list[str] | None):
+                 entree: Any):
         super().__init__(name="ihr-voix", daemon=True)
         self._arbitre = arbitre
         self._cfg = settings
-        self._mode = mode_entree
-        self._phrases = phrases
+        self._entree = entree
         self._stop = threading.Event()
         self.erreur: str = ""
         self.commandes_emises: list[str] = []
+
+    @staticmethod
+    def _dire(transition: Any) -> Any:
+        """Afficher le message du dialogue : le fil vocal ne disait rien du tout."""
+        if transition.message:
+            print(f"[robot] {transition.message}", flush=True)
+        return transition
 
     def demander_arret(self) -> None:
         """Demander l'arret du fil. Il se termine apres l'ecoute en cours."""
@@ -98,9 +112,8 @@ class FilVocal(threading.Thread):
         try:
             from llm_interpreter import LlmInterpreter
             from state_machine import Etat, MachineDialogue
-            from voice import ouvrir_entree
 
-            entree = ouvrir_entree(self._mode, self._cfg, self._phrases)
+            entree = self._entree
             interprete = LlmInterpreter(self._cfg)
             machine = MachineDialogue(
                 mots_accord=self._cfg["affirmative_words"],
@@ -111,17 +124,17 @@ class FilVocal(threading.Thread):
             while not self._stop.is_set() and machine.etat is not Etat.ARRET:
                 etat = machine.etat
                 if etat is Etat.ECOUTE:
-                    machine.entendu(entree.ecouter("Commande ?"))
+                    self._dire(machine.entendu(entree.ecouter("Commande ?")))
                 elif etat in (Etat.CONFIRMATION_COMMANDE, Etat.CONFIRMATION_ACTION):
-                    machine.repondu(entree.ecouter("oui ou non ?"))
+                    self._dire(machine.repondu(entree.ecouter("oui ou non ?")))
                 elif etat is Etat.INTERPRETATION:
                     resultat = interprete.interpreter(machine.commande)
                     if resultat.ok:
-                        machine.interprete(resultat.action)
+                        self._dire(machine.interprete(resultat.plan))
                     else:
-                        machine.echec_interpretation(resultat.erreur)
+                        self._dire(machine.echec_interpretation(resultat.erreur))
                 elif etat is Etat.EXECUTION:
-                    action = machine.action
+                    action = machine.plan.etapes[0]
                     self._arbitre.soumettre(Commande(
                         modalite="voix",
                         twist=Twist(action.linear, action.angular),
@@ -129,7 +142,7 @@ class FilVocal(threading.Thread):
                         motif=f"commande vocale « {action.nom} »",
                     ))
                     self.commandes_emises.append(action.nom)
-                    machine.execute()
+                    self._dire(machine.execute())
             entree.close()
         except Exception as exc:
             self.erreur = f"{type(exc).__name__}: {exc}"
@@ -234,8 +247,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                          with_window=not args.no_window)
 
     fil_voix: FilVocal | None = None
+    entree_vocale = None
     if not args.no_voice:
-        fil_voix = FilVocal(arbitre, devoir2_cfg, args.input or "clavier", args.phrases)
+        from voice import ouvrir_entree
+        # La fenetre de saisie (tkinter) doit etre creee ET animee par le fil principal.
+        entree_vocale = ouvrir_entree(args.input or "clavier", devoir2_cfg, args.phrases)
+        fil_voix = FilVocal(arbitre, devoir2_cfg, entree_vocale)
         fil_voix.start()
 
     print(f"Projet - classes suivies : {', '.join(classes)}")
@@ -247,9 +264,55 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     started = time.monotonic()
     fps = 0.0
     dernier_arbitrage = None
+    rect_obstacle = rectangle_turtlesim(
+        World(), float(config.section("turtlesim")["canvas_width"]))
+    marge_obstacle = float(projet_cfg.get("marge_obstacle", 0.6))
+    horizon_obstacle = float(projet_cfg.get("horizon_obstacle_s", 0.3))
+    obstacle_signale = False
+    print(f"Obstacle Lab1 (unites turtlesim xmin,ymin,xmax,ymax) : {rect_obstacle}")
+    canvas_turtlesim = float(config.section("turtlesim")["canvas_width"])
+    echelle_grille = canvas_turtlesim / World().largeur_cellules
+    planificateur = str(projet_cfg.get("planificateur_defaut", "theta_star"))
+    patience_contour = float(projet_cfg.get("contournement_patience_s", 0.5))
+    contour = None
+    dernier_avant = time.monotonic()
+    dernier_debug = 0.0
+    derniere_deliberation = ""
+    vue_grille = None
+    if not args.headless and not getattr(args, "no_grille", False):
+        vue_grille = VueGrilleProjet(
+            World(), charger_config_planif()["affichage"], canvas_turtlesim,
+            marge_obstacle)
+        vue_grille.construire()
+    mission = None
+    if getattr(args, "mission_lab1", False):
+        import math
+        mission = planifier_mission(World(), echelle_grille, marge_obstacle,
+                                    planificateur, planifier_chemin)
+        if mission is not None:
+            premier, depart_m = mission[0][0], mission[1]
+            placer_si_ros(depart_m[0], depart_m[1],
+                          math.atan2(premier[1] - depart_m[1], premier[0] - depart_m[0]))
+    effacer_si_ros()
+    if dessiner_si_ros(rect_obstacle, canvas_turtlesim):
+        print("[robot] obstacle du Lab 1 dessine dans turtlesim", flush=True)
+    if getattr(args, "mission_lab1", False):
+        if mission is None:
+            print("[robot] mission Lab1 : aucun chemin entre le depart et le but", flush=True)
+        else:
+            chemin_m, depart_m, but_m = mission
+            contour = Contournement(chemin_m, autonome=True)
+            print(f"[robot] mission Lab1 : {len(chemin_m)} points, de "
+                  f"({depart_m[0]:.2f}, {depart_m[1]:.2f}) a ({but_m[0]:.2f}, {but_m[1]:.2f})",
+                  flush=True)
+            if vue_grille is not None:
+                vue_grille.afficher_plan(depart_m, but_m, chemin_m)
 
     try:
         while True:
+            affichage = getattr(entree_vocale, "affichage", None)
+            if affichage is not None:
+                affichage.pump()
             ok, frame = capture.read()
             if not ok or frame is None:
                 if args.source:
@@ -302,8 +365,64 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             if journal.observer(instant_decision, arbitrage):
                 print(f"[arbitrage] {arbitrage.describe()}")
 
-            turtle.drive(linear=arbitrage.twist.linear_x,
-                         angular=arbitrage.twist.angular_z)
+            valides, _ = arbitre.valides(instant_decision)
+            decision = deliberer(valides)
+            if decision.motif != derniere_deliberation:
+                derniere_deliberation = decision.motif
+                print(f"[robot] delib : {decision.motif}", flush=True)
+            lineaire = decision.twist.linear_x
+            angulaire = decision.twist.angular_z
+            pose_actuelle = turtle.pose()
+            if lineaire > 0.0:
+                dernier_avant = time.monotonic()
+            if contour is not None:
+                if ("URGENCE" in arbitrage.describe()
+                        or (not contour.autonome
+                            and time.monotonic() - dernier_avant > patience_contour)):
+                    print(f"[robot] contournement annule : {arbitrage.describe()}", flush=True)
+                    contour = None
+                else:
+                    twist_c = contour.suivre(pose_actuelle, projet_cfg, calculer_consigne)
+                    if twist_c is None:
+                        print("[robot] contournement termine", flush=True)
+                        contour = None
+                    else:
+                        lineaire, angulaire = twist_c.linear_x, twist_c.angular_z
+            elif bloque(pose_actuelle.x, pose_actuelle.y, pose_actuelle.theta, lineaire,
+                        rect_obstacle, marge_obstacle, horizon_obstacle,
+                        angular_z=angulaire):
+                chemin_c = planifier_contournement(
+                    pose_actuelle.x, pose_actuelle.y, pose_actuelle.theta, rect_obstacle,
+                    marge_obstacle, canvas_turtlesim, World(), echelle_grille,
+                    planificateur, planifier_chemin)
+                if chemin_c:
+                    contour = Contournement(chemin_c, cap_final=pose_actuelle.theta)
+                    if vue_grille is not None:
+                        vue_grille.afficher_plan((pose_actuelle.x, pose_actuelle.y),
+                                                 chemin_c[-1], chemin_c)
+                    print("[robot] obstacle devant, je le contourne", flush=True)
+                elif not obstacle_signale:
+                    print("[robot] obstacle devant, contournement impossible : arret",
+                          flush=True)
+                    obstacle_signale = True
+                lineaire = 0.0
+            else:
+                obstacle_signale = False
+            turtle.drive(linear=lineaire, angular=angulaire)
+            dist_obstacle = (distance_au_rectangle(pose_actuelle.x, pose_actuelle.y,
+                                                   rect_obstacle)
+                             if rect_obstacle else 99.0)
+            if ((contour is not None or dist_obstacle < 0.9)
+                    and time.monotonic() - dernier_debug > 0.25):
+                dernier_debug = time.monotonic()
+                print(f"[debug] x={pose_actuelle.x:.2f} y={pose_actuelle.y:.2f} "
+                      f"th={pose_actuelle.theta:+.2f} dist={dist_obstacle:.2f} "
+                      f"contour={'oui' if contour is not None else 'non'} "
+                      f"lin={lineaire:+.2f} ang={angulaire:+.2f} "
+                      f"arb={arbitrage.modalite}", flush=True)
+            if vue_grille is not None:
+                vue_grille.maj_tortue(pose_actuelle.x, pose_actuelle.y)
+                vue_grille.pomper()
             turtle.spin_once(0.0)
 
             frames += 1
@@ -330,6 +449,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         if fil_voix is not None:
             fil_voix.demander_arret()
+        if vue_grille is not None:
+            vue_grille.fermer()
         tracker_mains.close()
         capture.release()
         if not args.headless:
@@ -362,6 +483,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backend", default=None, choices=["ros2", "sim", "auto"])
     parser.add_argument("--no-window", action="store_true",
                         help="ne pas ouvrir la fenetre du substitut de tortue")
+    parser.add_argument("--mission-lab1", action="store_true",
+                        help="aller du depart au but du Lab 1 en contournant l'obstacle (Theta*)")
+    parser.add_argument("--no-grille", action="store_true",
+                        help="ne pas afficher la grille du Lab 1")
     parser.add_argument("--no-voice", action="store_true",
                         help="desactiver la modalite vocale")
     parser.add_argument("--input", default=None,

@@ -155,6 +155,18 @@ class Arbitre:
             return self._peremption[commande.modalite]
         return min(self._peremption.values())
 
+    def valides(self, instant: float) -> tuple[list[Commande], list[str]]:
+        """Commandes encore valides a cet instant, et modalites perimees (meme regle que arbitrer)."""
+        valides: list[Commande] = []
+        perimees: list[str] = []
+        for commande in self._commandes.values():
+            age = max(0.0, instant - commande.instant)
+            if age > self._peremption_de(commande):
+                perimees.append(commande.modalite)
+            else:
+                valides.append(commande)
+        return valides, perimees
+
     def arbitrer(self, instant: float) -> Arbitrage:
         """
         --------------------------------------------------------------------------
