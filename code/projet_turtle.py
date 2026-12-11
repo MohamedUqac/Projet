@@ -59,6 +59,9 @@ from obstacle import bloque, distance_au_rectangle, rectangle_turtlesim  # noqa:
 from planif.world import World, load_config as charger_config_planif  # noqa: E402
 from grille_projet import VueGrilleProjet  # noqa: E402
 from contournement import Contournement, planifier_contournement, planifier_mission  # noqa: E402
+from destinations import (  # noqa: E402
+    PREFIXE_ACTION, cible_turtlesim, demander_destination, destination_en_attente,
+    plan_destination, planifier_vers, reconnaitre_destination)
 from chemin_sans_nav2 import planifier_chemin  # noqa: E402
 from object_tracker import ObjectTracker  # noqa: E402
 
@@ -119,6 +122,7 @@ class FilVocal(threading.Thread):
                 mots_accord=self._cfg["affirmative_words"],
                 mots_refus=self._cfg["negative_words"],
                 mots_sortie=self._cfg["quit_words"],
+                confirmer_plan=False,
             )
 
             while not self._stop.is_set() and machine.etat is not Etat.ARRET:
@@ -128,20 +132,43 @@ class FilVocal(threading.Thread):
                 elif etat in (Etat.CONFIRMATION_COMMANDE, Etat.CONFIRMATION_ACTION):
                     self._dire(machine.repondu(entree.ecouter("oui ou non ?")))
                 elif etat is Etat.INTERPRETATION:
+                    point = reconnaitre_destination(machine.commande)
+                    if point is not None:
+                        self._dire(machine.interprete(plan_destination(point)))
+                        continue
                     resultat = interprete.interpreter(machine.commande)
                     if resultat.ok:
                         self._dire(machine.interprete(resultat.plan))
                     else:
                         self._dire(machine.echec_interpretation(resultat.erreur))
                 elif etat is Etat.EXECUTION:
-                    action = machine.plan.etapes[0]
-                    self._arbitre.soumettre(Commande(
-                        modalite="voix",
-                        twist=Twist(action.linear, action.angular),
-                        instant=time.monotonic(),
-                        motif=f"commande vocale « {action.nom} »",
-                    ))
-                    self.commandes_emises.append(action.nom)
+                    # Chaque etape dure `duree_s` (angle ou distance demandes),
+                    # puis un arret explicite : sans lui la commande resterait
+                    # valable toute la validite de la voix et le robot depasserait.
+                    for action in machine.plan.etapes:
+                        if action.nom.startswith(PREFIXE_ACTION):
+                            demander_destination(action.nom[len(PREFIXE_ACTION):])
+                            self.commandes_emises.append(action.nom)
+                            continue
+                        fin = time.monotonic() + max(float(action.duree_s), 0.0)
+                        while not self._stop.is_set():
+                            self._arbitre.soumettre(Commande(
+                                modalite="voix",
+                                twist=Twist(action.linear, action.angular),
+                                instant=time.monotonic(),
+                                motif=f"commande vocale « {action.nom} »",
+                            ))
+                            reste = fin - time.monotonic()
+                            if reste <= 0.0:
+                                break
+                            self._stop.wait(min(0.2, reste))
+                        self._arbitre.soumettre(Commande(
+                            modalite="voix",
+                            twist=Twist(0.0, 0.0),
+                            instant=time.monotonic(),
+                            motif=f"fin de « {action.nom} »",
+                        ))
+                        self.commandes_emises.append(action.nom)
                     self._dire(machine.execute())
             entree.close()
         except Exception as exc:
@@ -285,7 +312,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             marge_obstacle)
         vue_grille.construire()
     mission = None
-    if getattr(args, "mission_lab1", False):
+    # La tortue demarre toujours au depart du Lab 1, hors de l'obstacle.
+    if projet_cfg.get("placer_au_depart", True) or getattr(args, "mission_lab1", False):
         import math
         mission = planifier_mission(World(), echelle_grille, marge_obstacle,
                                     planificateur, planifier_chemin)
@@ -373,6 +401,21 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             lineaire = decision.twist.linear_x
             angulaire = decision.twist.angular_z
             pose_actuelle = turtle.pose()
+            point_demande = destination_en_attente()
+            if point_demande is not None:
+                cible = cible_turtlesim(point_demande, World(), echelle_grille)
+                chemin_d = planifier_vers(
+                    pose_actuelle.x, pose_actuelle.y, cible, marge_obstacle,
+                    echelle_grille, World(), planificateur, planifier_chemin)
+                if chemin_d:
+                    contour = Contournement(chemin_d, autonome=True)
+                    print(f"[robot] je vais au point {point_demande} : "
+                          f"{len(chemin_d)} points de passage", flush=True)
+                    if vue_grille is not None:
+                        vue_grille.afficher_plan((pose_actuelle.x, pose_actuelle.y),
+                                                 cible, chemin_d)
+                else:
+                    print(f"[robot] point {point_demande} : aucun chemin possible", flush=True)
             if lineaire > 0.0:
                 dernier_avant = time.monotonic()
             if contour is not None:
